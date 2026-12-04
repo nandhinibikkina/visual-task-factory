@@ -11,15 +11,8 @@ if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
 from app.main import app  # noqa: E402
-from app.database import Base, engine, SessionLocal  # noqa: E402
+from app.database import SessionLocal  # noqa: E402
 from app.models import Question  # noqa: E402
-
-
-@pytest.fixture(autouse=True)
-def reset_db():
-    Base.metadata.drop_all(bind=engine)
-    Base.metadata.create_all(bind=engine)
-    yield
 
 
 def test_bar_chart_end_to_end_workflow():

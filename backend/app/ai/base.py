@@ -24,6 +24,7 @@ class VisionQueryResult:
 class VisionModelProvider(ABC):
     provider_name: str = ""
     available_models: List[str] = []
+    is_simulated: bool = False
 
     @abstractmethod
     def is_configured(self) -> bool:

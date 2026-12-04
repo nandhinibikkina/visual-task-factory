@@ -195,6 +195,7 @@ class FlowchartGenerator(BaseImageGenerator):
         subtype: Optional[str] = None,
         randomize: bool = True,
         seed: Optional[int] = None,
+        custom_data: Optional[Dict[str, Any]] = None,
     ) -> GeneratedImageArtifact:
         rng, actual_seed = make_rng(randomize=randomize, seed=seed)
         image_id = new_image_id()
@@ -251,7 +252,7 @@ class FlowchartGenerator(BaseImageGenerator):
         for node in nodes:
             _draw_node(ax, node)
 
-        title = template["title"]
+        title = str((custom_data or {}).get("title") or template["title"])
         ax.set_title(title, fontsize=13.5, fontweight="bold", color="#0F172A", pad=12)
 
         filename, file_path, width_px, height_px, file_size = save_figure_to_png(fig, image_id)

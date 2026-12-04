@@ -1,4 +1,4 @@
-"""Google Gemini Vision provider using google-genai SDK."""
+"""Google Gemini Vision provider using google-genai SDK with timeout and error classification."""
 from __future__ import annotations
 
 import json
@@ -15,20 +15,34 @@ from app.config import settings
 
 def _extract_concise_answer(raw_text: str) -> str:
     text = raw_text.strip()
-    # Look for explicit "Answer:" line if model provided reasoning
     match = re.search(r"(?:^|\n)\s*(?:final\s+)?answer\s*:\s*(.+)", text, flags=re.IGNORECASE)
     if match:
         candidate = match.group(1).strip()
         return candidate.splitlines()[0].strip().rstrip(".")
-    # Otherwise take the last non-empty line or stripped text
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
     if len(lines) == 1:
         return lines[0].rstrip(".")
     return lines[-1].rstrip(".") if lines else ""
 
 
+def _classify_gemini_error(exc: Exception) -> str:
+    msg = str(exc)
+    lower = msg.lower()
+    if "api_key_invalid" in lower or "api key not valid" in lower or "401" in lower or "403" in lower:
+        return (
+            "Invalid or unauthorized Google Gemini API key. "
+            "Verify your GEMINI_API_KEY in Settings or .env."
+        )
+    if "timeout" in lower or "timed out" in lower or "deadline" in lower:
+        return f"Gemini API request timed out after {settings.ai_timeout_seconds:.0f}s."
+    if "429" in lower or "quota" in lower or "rate limit" in lower:
+        return "Gemini API rate limit or quota exceeded. Please retry shortly."
+    return msg
+
+
 class GeminiVisionProvider(VisionModelProvider):
     provider_name = "gemini"
+    is_simulated = False
     available_models: List[str] = [
         "gemini-2.5-flash",
         "gemini-2.5-pro",
@@ -50,17 +64,25 @@ class GeminiVisionProvider(VisionModelProvider):
 
     def configuration_message(self) -> str:
         if self.is_configured():
-            return f"Gemini API is configured (default model: {self._default_model})."
+            return f"Gemini API is configured (default model: {self._default_model}, timeout: {settings.ai_timeout_seconds:.0f}s)."
         return (
             "Google Gemini API key is not configured. Please set GEMINI_API_KEY in your .env file "
-            "or configure it on the Settings page before running live AI model evaluations."
+            "or configure it on the Settings page before running live AI model evaluations. "
+            "(For local testing without an API key, you may explicitly select the Demo Simulator provider.)"
         )
 
     def _get_client(self):
         if not self.is_configured():
             raise ProviderNotConfiguredError(self.configuration_message())
         from google import genai
-        return genai.Client(api_key=self._api_key)
+        try:
+            from google.genai import types
+            return genai.Client(
+                api_key=self._api_key,
+                http_options=types.HttpOptions(timeout=int(settings.ai_timeout_seconds * 1000)),
+            )
+        except Exception:
+            return genai.Client(api_key=self._api_key)
 
     def answer_visual_question(
         self,
@@ -114,7 +136,7 @@ class GeminiVisionProvider(VisionModelProvider):
                 extracted_answer="",
                 latency_ms=elapsed_ms,
                 status="error",
-                error_message=str(exc),
+                error_message=_classify_gemini_error(exc),
             )
 
     def analyze_uploaded_image(
@@ -152,20 +174,23 @@ class GeminiVisionProvider(VisionModelProvider):
             f"Generate {num_questions} candidate questions grounded strictly in visible elements."
         )
 
-        client = self._get_client()
-        with Image.open(path) as img:
-            response = client.models.generate_content(
-                model=chosen_model,
-                contents=[img, prompt],
-            )
+        try:
+            client = self._get_client()
+            with Image.open(path) as img:
+                response = client.models.generate_content(
+                    model=chosen_model,
+                    contents=[img, prompt],
+                )
+        except ProviderNotConfiguredError:
+            raise
+        except Exception as exc:
+            raise RuntimeError(_classify_gemini_error(exc)) from exc
+
         raw_text = (getattr(response, "text", None) or "").strip()
-        # Strip markdown fences if present
         cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_text, flags=re.IGNORECASE | re.DOTALL).strip()
         try:
-            parsed = json.loads(cleaned)
-            return parsed
+            return json.loads(cleaned)
         except json.JSONDecodeError:
-            # Attempt substring extraction
             match = re.search(r"\{.*\}", cleaned, flags=re.DOTALL)
             if match:
                 return json.loads(match.group(0))

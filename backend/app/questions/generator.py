@@ -369,7 +369,8 @@ class QuestionGenerator:
         rng = random.Random(hash(image.id) & 0xFFFFFFFF)
         categories: List[str] = data["categories"]
         values: List[float] = data["values"]
-        percentages: List[float] = data["percentages"]
+        total_v = sum(values)
+        percentages: List[float] = [round((v / total_v) * 100.0, 1) for v in values]
         unit: str = data.get("unit", "%")
 
         max_idx = max(range(len(values)), key=lambda i: values[i])

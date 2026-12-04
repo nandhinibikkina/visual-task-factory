@@ -32,6 +32,7 @@ from app.models import (
 )
 from app.questions.generator import QuestionGenerator, new_question_id
 from app.schemas import (
+    CheckAnswerRequest,
     DashboardStatsOut,
     EvaluateModelRequest,
     EvaluationMetricsSummary,
@@ -41,6 +42,7 @@ from app.schemas import (
     GroundTruthOut,
     ImageDetailOut,
     ImageRecordOut,
+    ManualQuestionRequest,
     ManualReviewRequest,
     ProviderStatusOut,
     QuestionOut,
@@ -172,12 +174,16 @@ def generate_images(payload: GenerateImagesRequest, db: Session = Depends(get_db
     created_records: List[ImageRecordOut] = []
     for i in range(payload.count):
         item_seed = (payload.seed + i) if payload.seed is not None else None
-        artifact = generator.generate(
-            difficulty=payload.difficulty,
-            subtype=payload.subtype,
-            randomize=payload.randomize,
-            seed=item_seed,
-        )
+        try:
+            artifact = generator.generate(
+                difficulty=payload.difficulty,
+                subtype=payload.subtype,
+                randomize=payload.randomize,
+                seed=item_seed,
+                custom_data=payload.custom_data,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
         img_record = ImageRecord(
             id=artifact.image_id,
             filename=artifact.filename,
@@ -299,6 +305,18 @@ def upload_image(
     with open(dest_path, "wb") as out_f:
         shutil.copyfileobj(file.file, out_f)
 
+    file_size = os.path.getsize(dest_path)
+    max_bytes = settings.max_upload_size_mb * 1024 * 1024
+    if file_size == 0:
+        dest_path.unlink(missing_ok=True)
+        raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+    if file_size > max_bytes:
+        dest_path.unlink(missing_ok=True)
+        raise HTTPException(
+            status_code=400,
+            detail=f"File exceeds maximum allowed size of {settings.max_upload_size_mb} MB.",
+        )
+
     # Validate actual image bytes using Pillow
     try:
         with Image.open(dest_path) as im:
@@ -309,8 +327,6 @@ def upload_image(
         if dest_path.exists():
             dest_path.unlink()
         raise HTTPException(status_code=400, detail=f"Invalid or corrupted image file: {exc}")
-
-    file_size = os.path.getsize(dest_path)
     img_record = ImageRecord(
         id=image_id,
         filename=saved_filename,
@@ -532,6 +548,82 @@ def get_questions_for_image(image_id: str, db: Session = Depends(get_db)):
     return [_serialize_question(q, db) for q in questions]
 
 
+@router.post("/questions/manual", response_model=QuestionOut)
+def create_manual_question(payload: ManualQuestionRequest, db: Session = Depends(get_db)):
+    img = db.query(ImageRecord).filter(ImageRecord.id == payload.image_id).first()
+    if not img:
+        raise HTTPException(status_code=404, detail=f"Image '{payload.image_id}' not found.")
+
+    q_obj = Question(
+        id=new_question_id(),
+        image_id=img.id,
+        category=img.category,
+        question_text=payload.question_text.strip(),
+        expected_answer=payload.expected_answer.strip(),
+        difficulty=payload.difficulty,
+        reasoning_type=payload.reasoning_type,
+        verification_spec=None,
+        source_type="manual_user",
+    )
+    db.add(q_obj)
+    db.flush()
+
+    gt = GroundTruthAnswer(
+        question_id=q_obj.id,
+        reference_answer=payload.expected_answer.strip(),
+        answer_type="text",
+        is_verified=payload.verify_immediately,
+        verification_source="manual_review" if payload.verify_immediately else "unverified",
+    )
+    db.add(gt)
+    db.flush()
+
+    ver = VerificationRecord(
+        question_id=q_obj.id,
+        ground_truth_id=gt.id,
+        reference_answer=payload.expected_answer.strip(),
+        verification_result=payload.verify_immediately,
+        validation_status="manually_verified" if payload.verify_immediately else "pending_manual_review",
+        explanation=(
+            "Created manually by user and marked verified."
+            if payload.verify_immediately
+            else "Created manually by user; pending human verification review."
+        ),
+        verified_by="manual_reviewer" if payload.verify_immediately else "pending_human_review",
+    )
+    db.add(ver)
+    db.commit()
+    db.refresh(q_obj)
+    return _serialize_question(q_obj, db)
+
+
+@router.post("/check-answer")
+def check_submitted_answer(payload: CheckAnswerRequest, db: Session = Depends(get_db)):
+    q = db.query(Question).filter(Question.id == payload.question_id).first()
+    if not q:
+        raise HTTPException(status_code=404, detail=f"Question '{payload.question_id}' not found.")
+    gt = q.ground_truth
+    ref_ans = gt.reference_answer if gt else q.expected_answer
+    ans_type = gt.answer_type if gt else "text"
+    comp = compare_answers(
+        reference_answer=ref_ans,
+        model_answer=payload.submitted_answer,
+        answer_type=ans_type,
+    )
+    return {
+        "question_id": q.id,
+        "reference_answer": ref_ans,
+        "is_ground_truth_verified": bool(gt and gt.is_verified),
+        "submitted_answer": payload.submitted_answer,
+        "is_exact_match": comp.is_exact_match,
+        "is_numerical_match": comp.is_numerical_match,
+        "is_correct": comp.is_correct,
+        "accuracy_score": comp.accuracy_score,
+        "explanation": comp.explanation,
+        "error_analysis": comp.error_analysis,
+    }
+
+
 @router.post("/verify-answers", response_model=List[QuestionOut])
 def verify_answers(payload: VerifyAnswersRequest, db: Session = Depends(get_db)):
     query = db.query(Question)
@@ -644,7 +736,12 @@ def evaluate_model(payload: EvaluateModelRequest, db: Session = Depends(get_db))
         raise HTTPException(status_code=404, detail="No questions found for this image.")
 
     run_id = ModelEvaluator.new_run_id()
-    chosen_model = payload.model_name or settings.default_gemini_model
+    default_model_for_prov = (
+        provider.available_models[0]
+        if getattr(provider, "is_simulated", False) and provider.available_models
+        else settings.default_gemini_model
+    )
+    chosen_model = payload.model_name or default_model_for_prov
     eval_outputs: List[EvaluationResultOut] = []
     metric_rows: List[Dict[str, Any]] = []
 
@@ -659,11 +756,19 @@ def evaluate_model(payload: EvaluateModelRequest, db: Session = Depends(get_db))
                 ),
             )
 
-        query_res = provider.answer_visual_question(
-            image_path=img.file_path,
-            question_text=q.question_text,
-            model_name=chosen_model,
-        )
+        if getattr(provider, "is_simulated", False):
+            query_res = provider.answer_visual_question(
+                image_path=img.file_path,
+                question_text=q.question_text,
+                model_name=chosen_model,
+                reference_hint=gt.reference_answer,
+            )
+        else:
+            query_res = provider.answer_visual_question(
+                image_path=img.file_path,
+                question_text=q.question_text,
+                model_name=chosen_model,
+            )
 
         resp_record = AIModelResponse(
             question_id=q.id,
@@ -862,6 +967,59 @@ def get_dashboard_stats(db: Session = Depends(get_db)):
     accuracy_by_difficulty = [
         {"difficulty": k, "accuracy": v} for k, v in agg["difficulty_accuracy"].items()
     ]
+    accuracy_by_reasoning = [
+        {"reasoning_type": k, "accuracy": v} for k, v in agg["reasoning_accuracy"].items()
+    ]
+
+    model_buckets: Dict[str, List[EvaluationResultOut]] = {}
+    for item in eval_items:
+        model_buckets.setdefault(item.model_name, []).append(item)
+    model_comparison = []
+    for m_name, m_items in model_buckets.items():
+        m_correct = sum(1 for x in m_items if x.is_correct)
+        m_exact = sum(1 for x in m_items if x.is_exact_match)
+        model_comparison.append(
+            {
+                "model_name": m_name,
+                "provider": m_items[0].provider,
+                "total": len(m_items),
+                "correct": m_correct,
+                "incorrect": len(m_items) - m_correct,
+                "accuracy": round(m_correct / len(m_items) * 100.0, 2),
+                "exact_match_accuracy": round(m_exact / len(m_items) * 100.0, 2),
+            }
+        )
+
+    strengths_weaknesses: Dict[str, Any] = {"strengths": [], "weaknesses": []}
+    if accuracy_by_category or accuracy_by_reasoning:
+        sorted_cats = sorted(accuracy_by_category, key=lambda x: x["accuracy"], reverse=True)
+        sorted_reas = sorted(accuracy_by_reasoning, key=lambda x: x["accuracy"], reverse=True)
+        strengths_weaknesses = {
+            "best_category": sorted_cats[0] if sorted_cats else None,
+            "weakest_category": sorted_cats[-1] if sorted_cats else None,
+            "best_reasoning": sorted_reas[0] if sorted_reas else None,
+            "weakest_reasoning": sorted_reas[-1] if sorted_reas else None,
+            "strengths": [
+                f"{c['category'].replace('_', ' ').title()}: {c['accuracy']}%"
+                for c in sorted_cats
+                if c["accuracy"] >= 75.0
+            ]
+            + [
+                f"{r['reasoning_type'].replace('_', ' ').title()}: {r['accuracy']}%"
+                for r in sorted_reas
+                if r["accuracy"] >= 75.0
+            ],
+            "weaknesses": [
+                f"{c['category'].replace('_', ' ').title()}: {c['accuracy']}%"
+                for c in sorted_cats
+                if c["accuracy"] < 75.0
+            ]
+            + [
+                f"{r['reasoning_type'].replace('_', ' ').title()}: {r['accuracy']}%"
+                for r in sorted_reas
+                if r["accuracy"] < 75.0
+            ],
+        }
 
     # Recent activities built from real DB records
     activities: List[Dict[str, Any]] = []
@@ -893,6 +1051,7 @@ def get_dashboard_stats(db: Session = Depends(get_db)):
         verified_answers=verified_answers,
         pending_verification=pending_verification,
         completed_evaluations=completed_evaluations,
+        evaluated_models_count=len(model_buckets),
         overall_model_accuracy=overall_acc,
         exact_match_accuracy=exact_acc,
         numerical_accuracy=num_acc,
@@ -901,6 +1060,9 @@ def get_dashboard_stats(db: Session = Depends(get_db)):
         reasoning_distribution=reasoning_distribution,
         accuracy_by_category=accuracy_by_category,
         accuracy_by_difficulty=accuracy_by_difficulty,
+        accuracy_by_reasoning=accuracy_by_reasoning,
+        model_comparison=model_comparison,
+        strengths_weaknesses=strengths_weaknesses,
         recent_activities=activities[:10],
     )
 
@@ -936,13 +1098,43 @@ def export_report(
     )
 
 
+@router.get("/providers", response_model=List[ProviderStatusOut])
+def list_providers():
+    out: List[ProviderStatusOut] = []
+    for name in ProviderRegistry.list_providers():
+        prov = ProviderRegistry.get(name)
+        def_model = (
+            settings.default_gemini_model
+            if prov.provider_name == "gemini"
+            else (prov.available_models[0] if prov.available_models else "")
+        )
+        out.append(
+            ProviderStatusOut(
+                provider=prov.provider_name,
+                configured=prov.is_configured(),
+                is_simulated=getattr(prov, "is_simulated", False),
+                default_model=def_model,
+                available_models=prov.available_models,
+                message=prov.configuration_message(),
+                numerical_tolerance_pct=settings.numerical_tolerance_pct,
+            )
+        )
+    return out
+
+
 @router.get("/settings/provider", response_model=ProviderStatusOut)
 def get_provider_status(provider: str = "gemini"):
     prov = ProviderRegistry.get(provider)
+    def_model = (
+        settings.default_gemini_model
+        if prov.provider_name == "gemini"
+        else (prov.available_models[0] if prov.available_models else "")
+    )
     return ProviderStatusOut(
         provider=prov.provider_name,
         configured=prov.is_configured(),
-        default_model=settings.default_gemini_model,
+        is_simulated=getattr(prov, "is_simulated", False),
+        default_model=def_model,
         available_models=prov.available_models,
         message=prov.configuration_message(),
         numerical_tolerance_pct=settings.numerical_tolerance_pct,
@@ -965,6 +1157,7 @@ def update_provider_settings(payload: SettingsUpdateRequest):
     return ProviderStatusOut(
         provider=prov.provider_name,
         configured=prov.is_configured(),
+        is_simulated=getattr(prov, "is_simulated", False),
         default_model=settings.default_gemini_model,
         available_models=prov.available_models,
         message=prov.configuration_message(),

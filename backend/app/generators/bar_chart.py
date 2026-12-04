@@ -27,6 +27,7 @@ class BarChartGenerator(BaseImageGenerator):
         subtype: Optional[str] = None,
         randomize: bool = True,
         seed: Optional[int] = None,
+        custom_data: Optional[Dict[str, Any]] = None,
     ) -> GeneratedImageArtifact:
         rng, actual_seed = make_rng(randomize=randomize, seed=seed)
         image_id = new_image_id()
@@ -44,49 +45,67 @@ class BarChartGenerator(BaseImageGenerator):
         topic = rng.choice(DOMAIN_TOPICS)
         palette = rng.choice(PALETTES)
 
-        if difficulty == "easy":
-            n_cats = rng.randint(4, 5)
-            n_series = 1 if chosen_subtype in ("simple", "horizontal") else 2
-            scale_step = rng.choice([5, 10])
-            val_min, val_max = 10, 100
-        elif difficulty == "medium":
-            n_cats = rng.randint(4, 6)
-            n_series = 1 if chosen_subtype == "simple" else rng.randint(2, 3)
-            scale_step = rng.choice([1, 5, 10])
-            val_min, val_max = 20, 300
+        if custom_data and custom_data.get("categories") and custom_data.get("series"):
+            categories = [str(c) for c in custom_data["categories"]]
+            series_data = [
+                {
+                    "name": str(s.get("name", f"Series {idx + 1}")),
+                    "values": [float(v) for v in s["values"]],
+                }
+                for idx, s in enumerate(custom_data["series"])
+            ]
+            if any(len(s["values"]) != len(categories) for s in series_data):
+                raise ValueError("Each bar chart series must have the same number of values as categories.")
+            n_series = len(series_data)
+            if n_series > 1 and chosen_subtype == "simple":
+                chosen_subtype = "grouped"
+            title = str(custom_data.get("title") or f"Custom Bar Chart ({chosen_subtype.replace('_', ' ').title()})")
+            x_label = str(custom_data.get("x_label") or "Category")
+            y_label = str(custom_data.get("y_label") or "Value")
+            unit = str(custom_data.get("unit") or "")
         else:
-            n_cats = rng.randint(5, 6)
-            n_series = 2 if chosen_subtype == "simple" else rng.randint(2, 3)
+            if difficulty == "easy":
+                n_cats = rng.randint(4, 5)
+                n_series = 1 if chosen_subtype in ("simple", "horizontal") else 2
+                scale_step = rng.choice([5, 10])
+                val_min, val_max = 10, 100
+            elif difficulty == "medium":
+                n_cats = rng.randint(4, 6)
+                n_series = 1 if chosen_subtype == "simple" else rng.randint(2, 3)
+                scale_step = rng.choice([1, 5, 10])
+                val_min, val_max = 20, 300
+            else:
+                n_cats = rng.randint(5, 6)
+                n_series = 2 if chosen_subtype == "simple" else rng.randint(2, 3)
+                if chosen_subtype == "simple":
+                    n_series = 1
+                scale_step = rng.choice([1, 5])
+                val_min, val_max = 25, 500
+
             if chosen_subtype == "simple":
                 n_series = 1
-            scale_step = rng.choice([1, 5])
-            val_min, val_max = 25, 500
+            elif chosen_subtype in ("multiple", "grouped", "stacked") and n_series < 2:
+                n_series = 2
 
-        if chosen_subtype == "simple":
-            n_series = 1
-        elif chosen_subtype in ("multiple", "grouped", "stacked") and n_series < 2:
-            n_series = 2
+            categories = list(topic["labels"][:n_cats])
+            series_names = list(topic["series_names"][:n_series])
 
-        categories = list(topic["labels"][:n_cats])
-        series_names = list(topic["series_names"][:n_series])
+            series_data = []
+            for s_name in series_names:
+                vals = []
+                for _ in categories:
+                    raw = rng.randint(val_min // scale_step, val_max // scale_step) * scale_step
+                    vals.append(int(raw))
+                series_data.append({"name": s_name, "values": vals})
 
-        # Generate distinct, clean numeric values
-        series_data: List[Dict[str, Any]] = []
-        for s_idx, s_name in enumerate(series_names):
-            vals = []
-            for _ in categories:
-                raw = rng.randint(val_min // scale_step, val_max // scale_step) * scale_step
-                vals.append(int(raw))
-            series_data.append({"name": s_name, "values": vals})
+            if len(set(series_data[0]["values"])) == 1:
+                series_data[0]["values"][-1] += scale_step * 2
 
-        # Ensure at least slight variation so min/max are well-defined
-        if len(set(series_data[0]["values"])) == 1:
-            series_data[0]["values"][-1] += scale_step * 2
+            title = f"{topic['title_prefix']} ({chosen_subtype.replace('_', ' ').title()})"
+            x_label = topic["x_label"]
+            y_label = topic["y_label"]
+            unit = topic["unit"]
 
-        title = f"{topic['title_prefix']} ({chosen_subtype.replace('_', ' ').title()})"
-        x_label = topic["x_label"]
-        y_label = topic["y_label"]
-        unit = topic["unit"]
         orientation = "horizontal" if chosen_subtype == "horizontal" else "vertical"
         stacked = chosen_subtype == "stacked"
 

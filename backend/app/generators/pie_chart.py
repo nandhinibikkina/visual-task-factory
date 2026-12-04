@@ -53,6 +53,7 @@ class PieChartGenerator(BaseImageGenerator):
         subtype: Optional[str] = None,
         randomize: bool = True,
         seed: Optional[int] = None,
+        custom_data: Optional[Dict[str, Any]] = None,
     ) -> GeneratedImageArtifact:
         rng, actual_seed = make_rng(randomize=randomize, seed=seed)
         image_id = new_image_id()
@@ -70,45 +71,53 @@ class PieChartGenerator(BaseImageGenerator):
         topic = rng.choice(PIE_TOPICS)
         palette = rng.choice(PALETTES)
 
-        if difficulty == "easy":
-            n_slices = rng.randint(3, 4)
-        elif difficulty == "medium":
-            n_slices = rng.randint(4, 5)
+        if custom_data and custom_data.get("categories") and custom_data.get("values"):
+            categories = [str(c) for c in custom_data["categories"]]
+            values = [float(v) for v in custom_data["values"]]
+            if len(categories) != len(values) or len(categories) < 2:
+                raise ValueError("Pie chart requires at least 2 categories and matching values.")
+            if any(v <= 0 for v in values):
+                raise ValueError("All pie chart values must be positive.")
+            n_slices = len(categories)
+            unit = str(custom_data.get("unit") or "units")
+            title = str(custom_data.get("title") or "Custom Pie Chart")
         else:
-            n_slices = rng.randint(5, 6)
+            if difficulty == "easy":
+                n_slices = rng.randint(3, 4)
+            elif difficulty == "medium":
+                n_slices = rng.randint(4, 5)
+            else:
+                n_slices = rng.randint(5, 6)
 
-        if chosen_subtype == "multi_category" and n_slices < 5:
-            n_slices = min(5, len(topic["categories"]))
+            if chosen_subtype == "multi_category" and n_slices < 5:
+                n_slices = min(5, len(topic["categories"]))
 
-        categories = list(topic["categories"][:n_slices])
+            categories = list(topic["categories"][:n_slices])
 
-        if chosen_subtype == "percentage":
-            # Generate exact integer percentages summing to 100
-            weights = [rng.randint(8, 40) for _ in range(n_slices)]
-            total_w = sum(weights)
-            pcts = [round(w * 100 / total_w) for w in weights]
-            diff = 100 - sum(pcts)
-            pcts[0] += diff
-            values = [float(p) for p in pcts]
-            unit = "%"
-        else:
-            values = [float(rng.randint(15, 120) * 5) for _ in range(n_slices)]
-            unit = topic["unit"] if topic["unit"] != "%" else "units"
-
-        # Ensure unique max and min slices for unambiguous questions
-        if len(set(values)) < len(values):
-            for idx in range(len(values)):
-                values[idx] += idx * (1.0 if chosen_subtype == "percentage" else 5.0)
             if chosen_subtype == "percentage":
-                # Keep sum at 100
-                total_cur = sum(values)
-                values = [round(v * 100 / total_cur, 1) for v in values]
-                values[0] = round(values[0] + (100.0 - sum(values)), 1)
+                weights = [rng.randint(8, 40) for _ in range(n_slices)]
+                total_w = sum(weights)
+                pcts = [round(w * 100 / total_w) for w in weights]
+                diff = 100 - sum(pcts)
+                pcts[0] += diff
+                values = [float(p) for p in pcts]
+                unit = "%"
+            else:
+                values = [float(rng.randint(15, 120) * 5) for _ in range(n_slices)]
+                unit = topic["unit"] if topic["unit"] != "%" else "units"
+
+            if len(set(values)) < len(values):
+                for idx in range(len(values)):
+                    values[idx] += idx * (1.0 if chosen_subtype == "percentage" else 5.0)
+                if chosen_subtype == "percentage":
+                    total_cur = sum(values)
+                    values = [round(v * 100 / total_cur, 1) for v in values]
+                    values[0] = round(values[0] + (100.0 - sum(values)), 1)
+
+            title = f"{topic['title']} ({chosen_subtype.replace('_', ' ').title()})"
 
         total_val = sum(values)
         percentages = [round((v / total_val) * 100.0, 2) for v in values]
-
-        title = f"{topic['title']} ({chosen_subtype.replace('_', ' ').title()})"
         fig, ax = plt.subplots(figsize=(9.2, 5.8))
         fig.patch.set_facecolor("#FFFFFF")
 

@@ -129,6 +129,7 @@ class BaseImageGenerator(ABC):
         subtype: Optional[str] = None,
         randomize: bool = True,
         seed: Optional[int] = None,
+        custom_data: Optional[Dict[str, Any]] = None,
     ) -> GeneratedImageArtifact:
         """Generate a synthetic visual artifact and its structured source dataset."""
 

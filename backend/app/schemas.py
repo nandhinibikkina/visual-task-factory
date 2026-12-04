@@ -27,6 +27,7 @@ class GenerateImagesRequest(BaseModel):
     randomize: bool = True
     seed: Optional[int] = None
     auto_generate_questions: bool = False
+    custom_data: Optional[Dict[str, Any]] = None
 
 
 class ImageSourceDatasetOut(BaseModel):
@@ -176,6 +177,20 @@ class EvaluationMetricsSummary(BaseModel):
     results: List[EvaluationResultOut]
 
 
+class ManualQuestionRequest(BaseModel):
+    image_id: str
+    question_text: str = Field(min_length=3)
+    expected_answer: str = Field(min_length=1)
+    difficulty: DifficultyType = "medium"
+    reasoning_type: ReasoningType = "value_extraction"
+    verify_immediately: bool = False
+
+
+class CheckAnswerRequest(BaseModel):
+    question_id: str
+    submitted_answer: str
+
+
 class DashboardStatsOut(BaseModel):
     total_images: int
     synthetic_images: int
@@ -184,6 +199,7 @@ class DashboardStatsOut(BaseModel):
     verified_answers: int
     pending_verification: int
     completed_evaluations: int
+    evaluated_models_count: int = 0
     overall_model_accuracy: Optional[float] = None
     exact_match_accuracy: Optional[float] = None
     numerical_accuracy: Optional[float] = None
@@ -192,6 +208,9 @@ class DashboardStatsOut(BaseModel):
     reasoning_distribution: List[Dict[str, Any]]
     accuracy_by_category: List[Dict[str, Any]]
     accuracy_by_difficulty: List[Dict[str, Any]]
+    accuracy_by_reasoning: List[Dict[str, Any]] = []
+    model_comparison: List[Dict[str, Any]] = []
+    strengths_weaknesses: Dict[str, Any] = {}
     recent_activities: List[Dict[str, Any]]
 
 
@@ -204,6 +223,7 @@ class SettingsUpdateRequest(BaseModel):
 class ProviderStatusOut(BaseModel):
     provider: str
     configured: bool
+    is_simulated: bool = False
     default_model: str
     available_models: List[str]
     message: str

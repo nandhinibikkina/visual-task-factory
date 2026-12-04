@@ -4,6 +4,7 @@ from __future__ import annotations
 from typing import Dict, List
 
 from app.ai.base import VisionModelProvider
+from app.ai.demo_provider import DemoMockVisionProvider
 from app.ai.gemini_provider import GeminiVisionProvider
 from app.config import settings
 
@@ -13,7 +14,8 @@ class ProviderRegistry:
         "gemini": GeminiVisionProvider(
             api_key=settings.gemini_api_key,
             default_model=settings.default_gemini_model,
-        )
+        ),
+        "demo_mock": DemoMockVisionProvider(),
     }
 
     @classmethod
